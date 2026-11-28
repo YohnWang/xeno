@@ -117,6 +117,107 @@ struct basic_terminal
         }
     }
 
+    // 光标前一个单词的起始位置，单词以空白分隔。
+    int word_begin(int pos) const
+    {
+        while(pos > 0 && isblank((unsigned char)buf[pos - 1]))
+            pos--;
+        while(pos > 0 && !isblank((unsigned char)buf[pos - 1]))
+            pos--;
+        return pos;
+    }
+
+    // 光标后下一个单词的结束位置，跳过中间空白。
+    int word_end(int pos) const
+    {
+        while(pos < (int)buf.size() && isblank((unsigned char)buf[pos]))
+            pos++;
+        while(pos < (int)buf.size() && !isblank((unsigned char)buf[pos]))
+            pos++;
+        return pos;
+    }
+
+    // 光标移到行首。
+    void home()
+    {
+        if(char_index_next <= 0)
+            return;
+        if(echo_enabled)
+        {
+            for(int i = 0; i < char_index_next; i++)
+                putchar('\b');
+            fflush(stdout);
+        }
+        char_index_next = 0;
+    }
+
+    // 光标移到行尾。
+    void end()
+    {
+        if(char_index_next >= (int)buf.size())
+            return;
+        if(echo_enabled)
+        {
+            for(size_t i = char_index_next; i < buf.size(); i++)
+                putchar(buf[i]);
+            fflush(stdout);
+        }
+        char_index_next = buf.size();
+    }
+
+    // 光标移到前一个单词的开头。
+    void word_left()
+    {
+        int pos = word_begin(char_index_next);
+        if(pos == char_index_next)
+            return;
+        if(echo_enabled)
+        {
+            for(int i = pos; i < char_index_next; i++)
+                putchar('\b');
+            fflush(stdout);
+        }
+        char_index_next = pos;
+    }
+
+    // 光标移到下一个单词的末尾。
+    void word_right()
+    {
+        int pos = word_end(char_index_next);
+        if(pos == char_index_next)
+            return;
+        if(echo_enabled)
+        {
+            for(int i = char_index_next; i < pos; i++)
+                putchar(buf[i]);
+            fflush(stdout);
+        }
+        char_index_next = pos;
+    }
+
+    // 删除光标前的一个单词。
+    void pop_word()
+    {
+        int begin = word_begin(char_index_next);
+        int count = char_index_next - begin;
+        if(count <= 0)
+            return;
+        if(echo_enabled)
+        {
+            for(int i = 0; i < count; i++)
+                putchar('\b');
+            for(size_t i = char_index_next; i < buf.size(); i++)
+                putchar(buf[i]);
+            for(int i = 0; i < count; i++)
+                putchar(' ');
+            for(size_t i = buf.size(); i > (size_t)begin; i--)
+                putchar('\b');
+            fflush(stdout);
+        }
+        buf.erase(std::next(buf.begin(), begin), std::next(buf.begin(), char_index_next));
+        char_index_next = begin;
+    }
+
     void history_push(const std::string &s)
     {
         if(history.size() > 0 && history[history.size() - 1] == s)
@@ -291,6 +392,7 @@ struct basic_terminal
         }
         else if(arrow_key_state == -2)
         {
+            arrow_key_state = 0;
             if(ch == 'A')
                 history_up();
             else if(ch == 'B')
@@ -299,7 +401,36 @@ struct basic_terminal
                 right();
             else if(ch == 'D')
                 left();
+            else if(ch == '1')
+                arrow_key_state = -3; // ESC [ 1 ...
+        }
+        else if(arrow_key_state == -3)
+        {
+            arrow_key_state = (ch == ';') ? -4 : 0;
+        }
+        else if(arrow_key_state == -4)
+        {
+            arrow_key_state = (ch == '5') ? -5 : 0; // 5 表示 Ctrl 修饰
+        }
+        else if(arrow_key_state == -5)
+        {
             arrow_key_state = 0;
+            if(ch == 'C')
+                word_right();
+            else if(ch == 'D')
+                word_left();
+        }
+        else if(ch == 0x01) // Ctrl+A
+        {
+            home();
+        }
+        else if(ch == 0x05) // Ctrl+E
+        {
+            end();
+        }
+        else if(ch == 0x08 || ch == 0x17) // Ctrl+Backspace，VS Code 终端会发送 Ctrl+W
+        {
+            pop_word();
         }
         else if(ch == '\t')
         {
@@ -324,7 +455,7 @@ struct basic_terminal
             }
             return status::newline;
         }
-        else if(ch == 0x7F || ch == '\b')
+        else if(ch == 0x7F)
         {
             pop();
         }
