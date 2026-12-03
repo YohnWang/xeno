@@ -24,6 +24,15 @@ struct basic_terminal
     // 补全回调：给出命令词前缀，返回所有匹配的命令名。
     using completer_t = std::function<std::vector<std::string_view>(std::string_view)>;
 
+    // ESC 序列解析状态：ground 普通输入；esc 已收到 ESC；csi/ss3 正在接收对应序列。
+    enum class escape_state
+    {
+        ground = 0,
+        esc,
+        csi,
+        ss3
+    };
+
     std::string order;
     std::string buf;
     int char_index_next = 0;
@@ -35,12 +44,23 @@ struct basic_terminal
     xeno::static_queue<std::string, HistoryMax> history; // 0 为最旧，末尾为最新
     int history_index = -1; // -1 表示正在编辑新行，0 表示最新一条历史
     std::string pending;    // 浏览历史前正在编辑的行，向下翻回时恢复
-    int arrow_key_state = 0;
+
+    static constexpr size_t sequence_max = 8; // CSI 参数/中间字节上限
+    escape_state esc_state = escape_state::ground;
+    char sequence[sequence_max]{}; // 仅 [0, sequence_size) 有效
+    size_t sequence_size = 0;
 
     // 临时关闭/打开回显，用于密码等敏感输入。
     void echo(bool enable = true)
     {
         echo_enabled = enable;
+    }
+
+    // 清除 ESC 序列解析状态；sequence 内容无需清空，sequence_size 即有效长度。
+    void reset_escape()
+    {
+        esc_state = escape_state::ground;
+        sequence_size = 0;
     }
 
     // 复位行编辑状态与回显，历史记录保留。
@@ -51,7 +71,7 @@ struct basic_terminal
         char_index_next = 0;
         history_index = -1;
         pending.clear();
-        arrow_key_state = 0;
+        reset_escape();
         echo_enabled = true;
     }
 
@@ -377,50 +397,10 @@ struct basic_terminal
         newline = 2
     };
 
-    status read_one_char(int ch)
+    // 普通输入（非 ESC 序列）的处理，ESC 消歧后可直接重放当前字节。
+    status handle_char(int ch)
     {
-        if(ch == 0x1b)
-        {
-            arrow_key_state = -1;
-        }
-        else if(arrow_key_state == -1)
-        {
-            if(ch == '[')
-                arrow_key_state = -2;
-            else
-                arrow_key_state = 0;
-        }
-        else if(arrow_key_state == -2)
-        {
-            arrow_key_state = 0;
-            if(ch == 'A')
-                history_up();
-            else if(ch == 'B')
-                history_down();
-            else if(ch == 'C')
-                right();
-            else if(ch == 'D')
-                left();
-            else if(ch == '1')
-                arrow_key_state = -3; // ESC [ 1 ...
-        }
-        else if(arrow_key_state == -3)
-        {
-            arrow_key_state = (ch == ';') ? -4 : 0;
-        }
-        else if(arrow_key_state == -4)
-        {
-            arrow_key_state = (ch == '5') ? -5 : 0; // 5 表示 Ctrl 修饰
-        }
-        else if(arrow_key_state == -5)
-        {
-            arrow_key_state = 0;
-            if(ch == 'C')
-                word_right();
-            else if(ch == 'D')
-                word_left();
-        }
-        else if(ch == 0x01) // Ctrl+A
+        if(ch == 0x01) // Ctrl+A
         {
             home();
         }
@@ -458,6 +438,109 @@ struct basic_terminal
         else if(ch == 0x7F)
         {
             pop();
+        }
+
+        return status::none;
+    }
+
+    // CSI 带参数时只识别 "1;5" + C/D；无参数时 CSI 与 SS3 都支持
+    // 方向键和 Home/End，其余序列整体丢弃。
+    void dispatch_sequence(int ch)
+    {
+        if(esc_state == escape_state::csi && sequence_size != 0)
+        {
+            if(sequence_size == 3 && sequence[0] == '1'
+               && sequence[1] == ';' && sequence[2] == '5')
+            {
+                if(ch == 'C')
+                    word_right();
+                else if(ch == 'D')
+                    word_left();
+            }
+            return;
+        }
+
+        if(ch == 'A')
+            history_up();
+        else if(ch == 'B')
+            history_down();
+        else if(ch == 'C')
+            right();
+        else if(ch == 'D')
+            left();
+        else if(ch == 'H')
+            home();
+        else if(ch == 'F')
+            end();
+    }
+
+    static constexpr bool is_sequence_param(int ch)
+    {
+        return ch >= 0x20 && ch <= 0x3F;
+    }
+
+    static constexpr bool is_sequence_final(int ch)
+    {
+        return ch >= 0x40 && ch <= 0x7E;
+    }
+
+    status read_one_char(int ch)
+    {
+        // ESC 在任意状态都作废当前序列并重新等待：连续 ESC 各自独立，
+        // 未完成的 CSI/SS3 也在此丢弃。
+        if(ch == 0x1b)
+        {
+            reset_escape();
+            esc_state = escape_state::esc;
+            return status::none;
+        }
+
+        switch(esc_state)
+        {
+        case escape_state::ground:
+            return handle_char(ch);
+
+        case escape_state::esc:
+            if(ch == '[')
+            {
+                esc_state = escape_state::csi;
+                return status::none;
+            }
+            if(ch == 'O')
+            {
+                esc_state = escape_state::ss3;
+                return status::none;
+            }
+            // 单独的 ESC：忽略；当前字节按普通输入重放。
+            reset_escape();
+            return handle_char(ch);
+
+        case escape_state::csi:
+            if(is_sequence_param(ch))
+            {
+                if(sequence_size < sequence_max)
+                    sequence[sequence_size++] = (char)ch;
+                return status::none; // 超限字节丢弃，终止字节处按未知序列整体丢弃
+            }
+            if(is_sequence_final(ch))
+            {
+                dispatch_sequence(ch);
+                reset_escape();
+                return status::none;
+            }
+            // 非法字节：序列作废，当前字节按普通输入重放。
+            reset_escape();
+            return handle_char(ch);
+
+        case escape_state::ss3:
+            if(is_sequence_final(ch))
+            {
+                dispatch_sequence(ch);
+                reset_escape();
+                return status::none;
+            }
+            reset_escape();
+            return handle_char(ch);
         }
 
         return status::none;
