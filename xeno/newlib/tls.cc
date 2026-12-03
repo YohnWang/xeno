@@ -13,6 +13,7 @@ void * __aeabi_read_tp()
         ldr r0,=__aeabi_tp
         ldr r0,[r0]
         bx lr
+        .ltorg
     )");
 }
 
