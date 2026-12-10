@@ -41,10 +41,19 @@
 //          // a positional argument; anything not starting with '-' is one
 //          cmd.add_argument("source").help("file to read").action(...);
 //
+//          // -h/--help is registered automatically.  Claiming one of those
+//          // names for something else takes it over; the name nobody claimed
+//          // still prints the help:
+//          cmd.add_argument("-h", "--human-readable").flag()
+//             .action([] { std::println("human readable"); });
+//
+//          // ...and any option of yours can print the help instead:
+//          cmd.add_argument("-?").flag().as_help();
+//
 //          switch (cmd.parse(argc, argv))
 //          {
 //              case xeno::argsparser::status::ok:    break;
-//              case xeno::argsparser::status::help:  return 0;   // -h/--help, already printed
+//              case xeno::argsparser::status::help:  return 0;   // help was printed
 //              case xeno::argsparser::status::error: cmd.print_error(); return 2;
 //          }
 //      }
@@ -70,7 +79,11 @@
 //                          registered and take no value)
 //      --                  everything after it is a positional value
 //      -h, --help          registered automatically unless argsparser(false);
-//                          it prints the help and parse() returns status::help
+//                          giving one prints the help and parse() returns
+//                          status::help.  Registering -h or --help yourself
+//                          takes that name over: the automatic entry yields it
+//                          and keeps any name nobody claimed.  If both names
+//                          are claimed the automatic entry becomes inert.
 //      -1  -1.5  -2e-3     numbers, so never mistaken for options
 //
 //  Guarantees
@@ -95,6 +108,18 @@
 //  value.  For positionals the same vocabulary applies, except that .flag()
 //  there would mean "an argument that never takes anything".
 //
+//  Choosing the help option
+//  ------------------------
+//  .as_help() gives one of your own options the help action:
+//
+//      cmd.add_argument("-?").flag().as_help();
+//
+//  Giving -? then prints the help and parse() returns status::help, exactly
+//  like -h/--help.  It is meant for flags: consume() checks the help flag
+//  before any nargs() handling, so value counts and .append() never come into
+//  play.  A positional argument cannot be the help action; that is a
+//  registration error.
+//
 //  Tolerating what it does not know
 //  --------------------------------
 //      std::vector<std::string> unknown = cmd.parse_known_args(argc, argv);
@@ -104,10 +129,11 @@
 //  parse_known_args() collects unrecognized options and surplus positional
 //  values -- in the order they were written -- instead of failing on them;
 //  everything else (a known option missing its value, a repeated one, a
-//  missing required argument) is still an error, as is -h.  An unrecognized
-//  option does not swallow the words after it: those are matched normally, so
-//  they end up in the result only if nothing else claims them.  parser_status()
-//  reports what the last parse() or parse_known_args() returned.
+//  missing required argument) is still an error, as is the help option.  An
+//  unrecognized option does not swallow the words after it: those are matched
+//  normally, so they end up in the result only if nothing else claims them.
+//  parser_status() reports what the last parse() or parse_known_args()
+//  returned.
 //
 //  How many times?
 //  ---------------
@@ -319,7 +345,7 @@ public:
     enum class status
     {
         ok,
-        help,  // -h/--help was given (help was printed)
+        help,  // the help option was given (help was printed)
         error, // parse failed, see error()
     };
 
@@ -332,7 +358,10 @@ public:
     //  add_argument() returns one of these instead of a reference into the
     //  parser's storage, so a handle that is stored away cannot dangle when
     //  more arguments are added later.  Handles stay valid as long as the
-    //  parser does (nothing is ever removed), and are cheap to copy.
+    //  parser does (nothing is ever removed), and are cheap to copy.  A caller
+    //  may take a name away from the automatic help entry, but that only
+    //  removes a name, never an argument, so a stored handle still points at
+    //  the same entry.
     // -----------------------------------------------------------------------
     class argument_ref
     {
@@ -402,6 +431,24 @@ public:
             return *this;
         }
 
+        // Give this option the help action: when it is given, the help is
+        // printed and parse() returns status::help, exactly as for the
+        // automatic -h/--help.  Intended for flags: consume() checks the help
+        // flag before nargs(), so value counts and .append() never apply.
+        argument_ref &as_help()
+        {
+            if (!live())
+                return *this;
+            if (owner_->arguments_[index_].positional)
+            {
+                owner_->fail_registration("argument " + label() +
+                                          ": a positional argument cannot be the help action");
+                return *this;
+            }
+            owner_->arguments_[index_].is_help = true;
+            return *this;
+        }
+
         // The action runs once per value, with the value as std::string_view
         // (zero copy), as const std::string& / std::string (a temporary), or
         // with no parameter at all.  A flag runs it once with an empty value.
@@ -437,8 +484,10 @@ public:
         {
             const std::size_t index = arguments_.size();
             add_argument("-h", "--help").nargs(0).help("show this help message and exit");
-            if (arguments_.size() > index)
-                arguments_[index].is_help = true;
+            // Marked after the call, so this registration does not see itself
+            // as an entry whose names may be yielded.
+            arguments_[index].is_help = true;
+            arguments_[index].implicit_help = true;
         }
     }
 
@@ -486,6 +535,10 @@ public:
             list.emplace_back(name);
 
         const bool positional = !list.front().starts_with('-');
+
+        // Pass 1: validate every name before changing anything.  Taking a name
+        // away from the automatic help entry is allowed; a collision between
+        // caller-registered arguments is still fatal.
         for (const std::string &name : list)
         {
             if (name.size() < 2 && !positional)
@@ -494,8 +547,28 @@ public:
                 return dead(name, "a positional argument cannot be named '" + name + "'");
             if (positional && list.size() > 1)
                 return dead(name, "a positional argument takes exactly one name, got '" + name + "'");
-            if (find(name))
+            const argument *existing = find(name);
+            if (existing != nullptr && !existing->implicit_help)
                 return dead(name, "argument '" + name + "' is registered twice");
+        }
+
+        // Pass 2: nothing can fail from here on.  Yield the claimed names from
+        // the automatic help entry.  That entry is never erased: argument_ref
+        // stores an index, and the handle stays valid because names -- not
+        // arguments -- are what disappear.  Once its last name is gone it
+        // becomes inert: no name for find() to match, invalid for the help and
+        // usage output to skip.
+        for (argument &a : arguments_)
+        {
+            if (!a.implicit_help)
+                continue;
+            for (const std::string &name : list)
+                std::erase(a.names, name);
+            if (a.names.empty())
+            {
+                a.is_help = false;
+                a.invalid = true;
+            }
         }
 
         argument entry;
@@ -658,7 +731,8 @@ private:
         bool needed = false;
         bool positional = false;
         bool is_help = false;
-        bool invalid = false; // registration failed
+        bool implicit_help = false; // auto-registered -h/--help; its names can be yielded
+        bool invalid = false;       // registration failed
 
         std::string_view primary() const noexcept
         {

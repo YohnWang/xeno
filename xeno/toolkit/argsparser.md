@@ -20,7 +20,8 @@
   `std::to_chars` 转；最小程序里库自身代码约 13 KB（见[设计说明](#设计说明)）。
 * **全程 RAII。** 没有任何手工所有权；解析器本身就是持有 vector 和 string 的值类型。
 * **值从不被拷贝。** 回调拿到的是直接指向 `argv` 的 `std::string_view`。
-* **`-h/--help` 自动生成**，内容来自你注册的名字和 `.help()` 文本。
+* **`-h/--help` 自动生成**，内容来自你注册的名字和 `.help()` 文本；注册同名选项时会接管该名字，
+  自动项保留其余名字（见[帮助与错误](#帮助与错误)）。
 * **`parse_known_args()`** 把不认识的参数按原文顺序交回，正好用来转发给子命令。
 * **可重复出现是显式选项**（`.append()`），因为重复给同一个选项通常意味着打错字。
 
@@ -53,7 +54,7 @@ int main(int argc, char *argv[])
     switch (cmd.parse(argc, argv))
     {
     case xeno::argsparser::status::ok: break;
-    case xeno::argsparser::status::help: return 0; // 给了 -h/--help，帮助已经打印过
+    case xeno::argsparser::status::help: return 0; // 给了帮助选项，帮助已经打印过
     case xeno::argsparser::status::error: cmd.print_error(); return 2;
     }
 }
@@ -290,8 +291,35 @@ demo: error: unrecognized arguments: -cj4
 ## 帮助与错误
 
 `-h` 和 `--help` 由库自动注册。给出其中任一个都会打印帮助并返回
-`xeno::argsparser::status::help`，解析就此停止。想自己用这两个名字，先
-`xeno::argsparser cmd(false)` 构造——否则在自动注册的那个之上再注册 `-h` 会报"注册了两次"。
+`xeno::argsparser::status::help`，解析就此停止。
+
+调用者可以接管自动帮助项的名字：注册一个同名选项时，该名字归调用者，自动帮助项保留其余
+的名字。因此下面例子里的 `-h` 是“人类可读”，`--help` 仍然是帮助：
+
+```cpp
+xeno::argsparser cmd;
+cmd.add_argument("-h", "--human-readable").flag().action(...); // 拿走 -h
+
+cmd.parse({"ls", "--help"}); // -> status::help
+cmd.parse({"ls", "-h"});     // -> status::ok，human-readable 生效
+```
+
+如果 `-h` 和 `--help` 都被调用者拿走，自动帮助项就整个失效，不再出现在用法行和帮助里；
+它不会被从内部列表中删除，所以之前取得的 `argument_ref` 依然有效。调用者自己注册的选项之间
+重名仍然和以前一样是致命错误（`registered twice`）。
+
+也可以把自己注册的某个选项指定为帮助动作：
+
+```cpp
+cmd.add_argument("-?").flag().as_help(); // 给 -? 时打印帮助并返回 status::help
+```
+
+`.as_help()` 只设置帮助标志，不改变 `nargs()`；它面向的是开关（flag），因为解析时帮助标志
+先于取值规则检查，`.nargs(1)` / `.append()` 对帮助选项没有实际意义。位置参数不能作为帮助
+动作，这种注册会被记为注册错误（之后 `parse()` 只能返回 `status::error`）。
+
+仍然可以用 `xeno::argsparser cmd(false)` 完全不注册自动帮助项；这时 `.as_help()` 是提供
+帮助动作的方式。
 
 ```cpp
 cmd.print_help();    // 用法 + 位置参数 + 选项 -> stdout
@@ -332,9 +360,9 @@ dispatch to: build
 返回，而且不认识的选项不会吞掉紧跟其后的词（上面的 `-v --jobs 4` 里，`--jobs` 被交回，`4` 跟在
 它后面）。
 
-除此之外的错误照旧：已知选项缺值、没加 `.append()` 却重复出现、缺必需参数、以及 `-h`。这些情况
-下什么都不收集，`parser_status()` 是 `error`。返回的字符串是副本，所以就算来源 `argv` 已经销毁，
-结果依然有效。
+除此之外的错误照旧：已知选项缺值、没加 `.append()` 却重复出现、缺必需参数、以及帮助选项
+（默认 `-h`/`--help`）。这些情况下什么都不收集，`parser_status()` 是 `error`。返回的字符串
+是副本，所以就算来源 `argv` 已经销毁，结果依然有效。
 
 ## API 速查
 
@@ -347,7 +375,7 @@ public:
     enum class status { ok, help, error };
     static constexpr std::size_t max;                    // nargs 的"无限"哨兵
 
-    explicit argsparser(bool add_help = true);
+    explicit argsparser(bool add_help = true);            // 自动注册 -h/--help，名字可被接管
 
     argument_ref add_argument(names...);                 // "-t", "--target" / "source"
 
@@ -378,7 +406,8 @@ public:
 | `.nargs(n)` / `.nargs(lo, hi)` | 精确 / 区间的值个数 |
 | `.append()` | 允许该选项重复出现 |
 | `.required()` | 该选项必须出现 |
-| `.help(text)` | `-h` 里显示的那句话 |
+| `.help(text)` | 帮助里显示的那句话 |
+| `.as_help()` | 把该选项设为帮助动作（仅限选项） |
 | `.action(f)` | 每个值调用一次 |
 | `.name()` | 主名字，例如 `"-t"` |
 | `.occurrences()` | 上一次解析看到它的次数 |
@@ -439,10 +468,3 @@ xeno 工程本身使用 C++26 / GCC 16。
 * 没有长选项前缀缩写，没有 `@file` 响应文件，没有环境变量。
 * 不做 `int`/`double` 转换：回调拿到的是文本，转换是你自己的事。
 
-## 验证
-
-迁移后使用原仓库的完整自测 `test_argsparser.cc`（未随头文件迁入本仓库）编译运行：
-
-- host（g++-16，C++26）：231 项检查全部通过。
-- `arm-none-eabi-g++` 16.2.0 按工程同款 Cortex-M7 flags 做 `-fsyntax-only`：通过。
-- `./build.sh` 构建与 `arm_simulator` 运行：正常，退出码 0。
