@@ -1,5 +1,7 @@
-#include<algorithm>
+#pragma once
+
 #include<cerrno>
+#include<charconv>
 #include<cstdio>
 #include<cstring>
 #include<string>
@@ -9,34 +11,37 @@
 
 #include<dirent.h>
 #include<fcntl.h>
+#include<malloc.h>
 #include<sys/stat.h>
 
 #include<xeno/argsparser.h>
 #include<xeno/filesystem.h>
+#include<xeno/port.h>
 #include<xeno/shell.h>
-#include<xeno/syscmd.h>
 
-namespace
+namespace xeno::syscmd_detail
 {
 
-using xeno::argsparser;
-
 // syscmd 维护一个用户态当前目录；所有路径在进入 VFS 前都转成绝对路径。
-std::string cwd = "/";
+inline std::string& __cwd()
+{
+    static std::string cwd = "/";
+    return cwd;
+}
 
-std::string absolute(std::string_view path)
+inline std::string absolute(std::string_view path)
 {
     if(!path.empty() && path.front() == '/')
         return std::string{xeno::path{path}};
 
-    std::string s = cwd;
+    std::string s = __cwd();
     if(s != "/")
         s.push_back('/');
     s.append(path);
     return std::string{xeno::path{s}};
 }
 
-std::string join(const std::string &dir, std::string_view name)
+inline std::string join(const std::string &dir, std::string_view name)
 {
     std::string s = dir;
     if(s != "/")
@@ -45,13 +50,13 @@ std::string join(const std::string &dir, std::string_view name)
     return std::string{xeno::path{s}};
 }
 
-void report(const char *cmd, std::string_view path)
+inline void report(const char *cmd, std::string_view path)
 {
     std::printf("%s: %.*s: %s\n", cmd, (int)path.size(), path.data(), std::strerror(errno));
 }
 
 // 0=继续执行，1=已处理（help），-1=解析错误
-int parse_args(argsparser &parser, int argc, const char *argv[])
+inline int parse_args(argsparser &parser, int argc, const char *argv[])
 {
     switch(parser.parse(argc, argv))
     {
@@ -66,7 +71,7 @@ int parse_args(argsparser &parser, int argc, const char *argv[])
     return -1;
 }
 
-std::string mode_string(mode_t mode)
+inline std::string mode_string(mode_t mode)
 {
     std::string s = "----------";
     if(S_ISDIR(mode)) s[0] = 'd';
@@ -83,10 +88,54 @@ std::string mode_string(mode_t mode)
     return s;
 }
 
-int cmd_ls(int argc, const char *argv[])
+// 以 1024 为底格式化字节数；iec 为真时用 B/Ki/Mi，否则用 K/M/G（Linux ls/free 各自风格）。
+inline std::string human_size(size_t n, bool iec = false)
+{
+    static constexpr const char *plain[] = {"", "K", "M", "G", "T", "P"};
+    static constexpr const char *iec_units[] = {"B", "Ki", "Mi", "Gi", "Ti", "Pi"};
+    const char *const *units = iec ? iec_units : plain;
+
+    size_t unit = 1;
+    unsigned u = 0;
+    while(u + 1 < 6 && n / unit >= 1024)
+    {
+        unit *= 1024;
+        ++u;
+    }
+
+    char buf[24];
+    char *p = buf;
+    if(u == 0)
+    {
+        p = std::to_chars(p, buf + sizeof buf, n).ptr;
+    }
+    else
+    {
+        size_t whole = n / unit;
+        size_t tenths = (size_t)(((unsigned long long)(n % unit) * 10 + unit / 2) / unit);
+        if(whole < 10)
+        {
+            p = std::to_chars(p, buf + sizeof buf, whole).ptr;
+            *p++ = '.';
+            p = std::to_chars(p, buf + sizeof buf, tenths).ptr;
+        }
+        else
+        {
+            if(tenths >= 5)
+                ++whole;
+            p = std::to_chars(p, buf + sizeof buf, whole).ptr;
+        }
+    }
+    std::string s(buf, p);
+    s += units[u];
+    return s;
+}
+
+inline int cmd_ls(int argc, const char *argv[])
 {
     bool long_format = false;
     bool show_all = false;
+    bool human = false;
     std::vector<std::string_view> paths;
 
     argsparser parser;
@@ -94,6 +143,8 @@ int cmd_ls(int argc, const char *argv[])
         .action([&]{ long_format = true; });
     parser.add_argument("-a", "--all").flag().help("include entries starting with .")
         .action([&]{ show_all = true; });
+    parser.add_argument("-h", "--human-readable").flag().help("human-readable sizes")
+        .action([&]{ human = true; });
     parser.add_argument("path").any_args().help("files or directories")
         .action([&](std::string_view v){ paths.push_back(v); });
 
@@ -119,7 +170,10 @@ int cmd_ls(int argc, const char *argv[])
 
         if(!S_ISDIR(sb.st_mode))
         {
-            if(long_format)
+            if(long_format && human)
+                std::printf("%s %8s %.*s\n", mode_string(sb.st_mode).c_str(),
+                            human_size(sb.st_size).c_str(), (int)v.size(), v.data());
+            else if(long_format)
                 std::printf("%s %8ld %.*s\n", mode_string(sb.st_mode).c_str(),
                             (long)sb.st_size, (int)v.size(), v.data());
             else
@@ -138,7 +192,7 @@ int cmd_ls(int argc, const char *argv[])
             std::printf("%.*s:\n", (int)v.size(), v.data());
 
         std::vector<std::string> names;
-        struct dirent *e;
+        dirent *e;
         while((e = readdir(d)) != nullptr)
         {
             if(!show_all && e->d_name[0] == '.')
@@ -157,8 +211,14 @@ int cmd_ls(int argc, const char *argv[])
 
             struct stat es;
             if(__vfs.stat(join(ap, name).c_str(), &es) == 0)
-                std::printf("%s %8ld %s\n", mode_string(es.st_mode).c_str(),
-                            (long)es.st_size, name.c_str());
+            {
+                if(human)
+                    std::printf("%s %8s %s\n", mode_string(es.st_mode).c_str(),
+                                human_size(es.st_size).c_str(), name.c_str());
+                else
+                    std::printf("%s %8ld %s\n", mode_string(es.st_mode).c_str(),
+                                (long)es.st_size, name.c_str());
+            }
             else
                 std::printf("?         %s\n", name.c_str());
         }
@@ -170,7 +230,7 @@ int cmd_ls(int argc, const char *argv[])
     return rc;
 }
 
-int cmd_cat(int argc, const char *argv[])
+inline int cmd_cat(int argc, const char *argv[])
 {
     std::vector<std::string_view> paths;
 
@@ -214,7 +274,7 @@ int cmd_cat(int argc, const char *argv[])
     return rc;
 }
 
-int cmd_touch(int argc, const char *argv[])
+inline int cmd_touch(int argc, const char *argv[])
 {
     std::vector<std::string_view> paths;
 
@@ -246,7 +306,7 @@ int cmd_touch(int argc, const char *argv[])
     return rc;
 }
 
-int make_tree(const std::string &path)
+inline int make_tree(const std::string &path)
 {
     xeno::path p{path};
     if(p.is_root())
@@ -279,7 +339,7 @@ int make_tree(const std::string &path)
     return 0;
 }
 
-int cmd_mkdir(int argc, const char *argv[])
+inline int cmd_mkdir(int argc, const char *argv[])
 {
     bool parents = false;
     std::vector<std::string_view> paths;
@@ -313,7 +373,7 @@ int cmd_mkdir(int argc, const char *argv[])
     return rc;
 }
 
-int remove_path(const std::string &path, bool recursive, bool force)
+inline int remove_path(const std::string &path, bool recursive, bool force)
 {
     struct stat sb;
     if(__vfs.stat(path.c_str(), &sb) < 0)
@@ -349,7 +409,7 @@ int remove_path(const std::string &path, bool recursive, bool force)
 
     // 先收集名字再关闭目录，避免边遍历边删除
     std::vector<std::string> names;
-    struct dirent *e;
+    dirent *e;
     while((e = readdir(d)) != nullptr)
         if(std::strcmp(e->d_name, ".") != 0 && std::strcmp(e->d_name, "..") != 0)
             names.emplace_back(e->d_name);
@@ -368,7 +428,7 @@ int remove_path(const std::string &path, bool recursive, bool force)
     return rc;
 }
 
-int cmd_rm(int argc, const char *argv[])
+inline int cmd_rm(int argc, const char *argv[])
 {
     bool recursive = false;
     bool force = false;
@@ -393,7 +453,7 @@ int cmd_rm(int argc, const char *argv[])
     return rc;
 }
 
-int cmd_cd(int argc, const char *argv[])
+inline int cmd_cd(int argc, const char *argv[])
 {
     std::vector<std::string_view> paths;
 
@@ -423,27 +483,62 @@ int cmd_cd(int argc, const char *argv[])
         return 1;
     }
 
-    cwd = std::move(target);
+    __cwd() = std::move(target);
     return 0;
 }
 
-int cmd_pwd(int argc, const char *argv[])
+inline int cmd_pwd(int argc, const char *argv[])
 {
     argsparser parser;
     int st = parse_args(parser, argc, argv);
     if(st != 0)
         return st < 0 ? 2 : 0;
 
-    std::printf("%s\n", cwd.c_str());
+    std::printf("%s\n", __cwd().c_str());
     return 0;
 }
 
-} // namespace
+inline int cmd_free(int argc, const char *argv[])
+{
+    bool human = false;
+
+    argsparser parser;
+    parser.add_argument("-h", "--human").flag().help("human-readable sizes")
+        .action([&]{ human = true; });
+
+    int st = parse_args(parser, argc, argv);
+    if(st != 0)
+        return st < 0 ? 2 : 0;
+
+    size_t total = __malloc_buf_size();
+    struct mallinfo mi = mallinfo();
+    size_t used = mi.uordblks;
+    size_t avail = total - used;
+
+    std::printf("%-4s %10s %10s %10s %10s %10s %6s %10s\n",
+                "", "total", "used", "free", "arena", "fordblks", "nfree", "top");
+    if(human)
+        std::printf("%-4s %10s %10s %10s %10s %10s %6lu %10s\n",
+                    "Mem:", human_size(total, true).c_str(),
+                    human_size(used, true).c_str(), human_size(avail, true).c_str(),
+                    human_size(mi.arena, true).c_str(),
+                    human_size(mi.fordblks, true).c_str(), (unsigned long)mi.ordblks,
+                    human_size(mi.keepcost, true).c_str());
+    else
+        std::printf("%-4s %10lu %10lu %10lu %10lu %10lu %6lu %10lu\n",
+                    "Mem:", (unsigned long)total, (unsigned long)used, (unsigned long)avail,
+                    (unsigned long)mi.arena, (unsigned long)mi.fordblks,
+                    (unsigned long)mi.ordblks, (unsigned long)mi.keepcost);
+    return 0;
+}
+
+} // namespace xeno::syscmd_detail
 
 namespace xeno
 {
 
-void syscmd_init()
+// 把文件系统相关命令注册到默认 shell；可重复调用。
+inline void syscmd_init()
 {
     static bool initialized = false;
     if(initialized)
@@ -457,13 +552,14 @@ void syscmd_init()
     };
 
     static constexpr command commands[] = {
-        {"ls",    cmd_ls},
-        {"cat",   cmd_cat},
-        {"touch", cmd_touch},
-        {"mkdir", cmd_mkdir},
-        {"rm",    cmd_rm},
-        {"cd",    cmd_cd},
-        {"pwd",   cmd_pwd},
+        {"ls",    syscmd_detail::cmd_ls},
+        {"cat",   syscmd_detail::cmd_cat},
+        {"touch", syscmd_detail::cmd_touch},
+        {"mkdir", syscmd_detail::cmd_mkdir},
+        {"rm",    syscmd_detail::cmd_rm},
+        {"cd",    syscmd_detail::cmd_cd},
+        {"pwd",   syscmd_detail::cmd_pwd},
+        {"free",  syscmd_detail::cmd_free},
     };
 
     for(auto &cmd: commands)
