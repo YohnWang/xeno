@@ -89,6 +89,7 @@ struct fault_trace_context
     stacktrace_array *out;
     uintptr_t fault_pc;
     uintptr_t last_pc;
+    uintptr_t last_sp;
     bool reached_fault;
 };
 
@@ -108,11 +109,14 @@ static _Unwind_Reason_Code fault_trace_callback(struct _Unwind_Context *context,
     if(pc == 0 || ctx->out->n >= static_cast<int>(std::size(ctx->out->a)))
         return _URC_END_OF_STACK;
 
-    /* Once the thread entry trampoline is reached there is no real caller
-       chain left; EHABI can end up walking the same frame forever. */
-    if(ctx->out->n > 1 && pc == ctx->last_pc)
+    /* Without a recoverable LR (entry trampoline/assembly) EHABI can walk the
+       same frame forever: PC and SP both stay unchanged.  Recursion reuses
+       the same PC but SP changes on every level. */
+    uintptr_t sp = static_cast<uintptr_t>(_Unwind_GetGR(context, 13));
+    if(pc == ctx->last_pc && sp == ctx->last_sp)
         return _URC_END_OF_STACK;
     ctx->last_pc = pc;
+    ctx->last_sp = sp;
 
     ctx->out->a[ctx->out->n++] = pc - 1;
     return _URC_NO_REASON;
@@ -127,7 +131,7 @@ static void store_fault_stacktrace(stacktrace_array *out, uintptr_t fault_pc)
     const uintptr_t normalized = fault_pc & ~uintptr_t(1);
     out->a[out->n++] = normalized;
 
-    fault_trace_context ctx{out, normalized, 0, false};
+    fault_trace_context ctx{out, normalized, 0, 0, false};
     _Unwind_Backtrace(fault_trace_callback, &ctx);
 }
 
