@@ -13,7 +13,9 @@
 #include<dirent.h>
 #include<fcntl.h>
 #include<malloc.h>
+#include<sys/reboot.h>
 #include<sys/stat.h>
+#include<unistd.h>
 
 #include<xeno/argsparser.h>
 #include<xeno/filesystem.h>
@@ -598,6 +600,21 @@ inline int cmd_df(int argc, const char *argv[])
     return 0;
 }
 
+inline int cmd_reboot(int argc, const char *argv[])
+{
+    argsparser parser;
+    int st = parse_args(parser, argc, argv);
+    if(st != 0)
+        return st < 0 ? 2 : 0;
+
+    if(::reboot(RB_AUTOBOOT) < 0)
+    {
+        report("reboot", "/dev/reboot");
+        return 1;
+    }
+    return 0;
+}
+
 } // namespace xeno::syscmd_detail
 
 namespace xeno
@@ -628,6 +645,7 @@ inline void syscmd_init()
         {"free",  syscmd_detail::cmd_free},
         {"mount", syscmd_detail::cmd_mount},
         {"df",    syscmd_detail::cmd_df},
+        {"reboot", syscmd_detail::cmd_reboot},
     };
 
     for(auto &cmd: commands)

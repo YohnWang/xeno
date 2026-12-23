@@ -6,6 +6,7 @@
 #include<charconv>
 #include<iterator>
 #include<fcntl.h>
+#include<errno.h>
 
 int _getpid_r(struct _reent *)
 {
@@ -26,13 +27,14 @@ void _exit(int status)
 
 int reboot(int op)
 {
-    int fd = open("/dev/reboot", O_RDWR);
-    if(fd == -1)
-    {
-        errno = EPERM;
+    int fd = open("/dev/reboot", O_WRONLY);
+    if(fd < 0)
         return -1;
-    }
-    write(fd, &op, sizeof op);
-    errno = EINVAL;
+
+    // 写入后设备应执行重启，正常情况下不会返回。
+    int n = write(fd, &op, sizeof op);
+    int error = n < 0 ? errno : EIO;
+    close(fd);
+    errno = error;
     return -1;
 }
