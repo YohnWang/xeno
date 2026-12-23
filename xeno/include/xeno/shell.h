@@ -632,14 +632,14 @@ struct shell
         return 0;
     }
 
-    int execute(std::string_view s)
+    int execute(std::string_view s, bool enforce_authorization = false)
     {
         auto v = string_split(s);
         if(v.empty())
             return 0;
 
         auto it = commands.find(v[0]);
-        if(it == commands.end() || !visible(it->second))
+        if(it == commands.end() || (enforce_authorization && !visible(it->second)))
         {
             std::printf("%s: command not found\n", v[0].c_str());
             return 127;
@@ -654,7 +654,7 @@ struct shell
 
     int system(std::string_view cmd)
     {
-        return execute(cmd);
+        return execute(cmd, false);
     }
 
     int system(const char *cmd)
@@ -777,7 +777,7 @@ inline void shell_start()
 
             auto st = term.read_one_char(ch);
             if(st == terminal::status::ready)
-                sh.execute(term.getbuf());
+                sh.execute(term.getbuf(), true);
             if(st != terminal::status::none && __shell_running())
                 term.show_prompt();
         }
