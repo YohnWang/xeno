@@ -932,4 +932,40 @@ int fatfs::stat(const char *pathname, struct stat *buf)
     return 0;
 }
 
+const char *fatfs::fs_type() const
+{
+    return "fatfs";
+}
+
+int fatfs::statfs(struct statfs *buf)
+{
+    std::lock_guard _{fatfs_mutex()};
+    if(!state_->mounted)
+    {
+        errno = ENODEV;
+        return -1;
+    }
+
+    std::string root = state_->full_path("/");
+    DWORD free_clusters = 0;
+    FATFS *volume = nullptr;
+    FRESULT fr = f_getfree(root.c_str(), &free_clusters, &volume);
+    if(fr != FR_OK)
+        return fail(fr);
+
+#if FF_MAX_SS != FF_MIN_SS
+    uint64_t sector_size = volume->ssize;
+#else
+    uint64_t sector_size = FF_MAX_SS;
+#endif
+    uint64_t blocks = volume->n_fatent > 2 ? volume->n_fatent - 2 : 0;
+
+    *buf = {};
+    buf->f_bsize = (uint64_t)volume->csize * sector_size;
+    buf->f_blocks = blocks;
+    buf->f_bfree = free_clusters;
+    buf->f_bavail = free_clusters;
+    return 0;
+}
+
 }

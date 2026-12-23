@@ -101,6 +101,11 @@ class devfs: public ifs
 
 public:
 
+    const char *fs_type() const override
+    {
+        return "devfs";
+    }
+
     int mknod(path p, devfile *file)
     {
         std::lock_guard _{mutex};

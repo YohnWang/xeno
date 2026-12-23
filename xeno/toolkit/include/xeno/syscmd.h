@@ -2,6 +2,7 @@
 
 #include<cerrno>
 #include<charconv>
+#include<cstdint>
 #include<cstdio>
 #include<cstring>
 #include<string>
@@ -89,13 +90,13 @@ inline std::string mode_string(mode_t mode)
 }
 
 // 以 1024 为底格式化字节数；iec 为真时用 B/Ki/Mi，否则用 K/M/G（Linux ls/free 各自风格）。
-inline std::string human_size(size_t n, bool iec = false)
+inline std::string human_size(uint64_t n, bool iec = false)
 {
     static constexpr const char *plain[] = {"", "K", "M", "G", "T", "P"};
     static constexpr const char *iec_units[] = {"B", "Ki", "Mi", "Gi", "Ti", "Pi"};
     const char *const *units = iec ? iec_units : plain;
 
-    size_t unit = 1;
+    uint64_t unit = 1;
     unsigned u = 0;
     while(u + 1 < 6 && n / unit >= 1024)
     {
@@ -111,8 +112,8 @@ inline std::string human_size(size_t n, bool iec = false)
     }
     else
     {
-        size_t whole = n / unit;
-        size_t tenths = (size_t)(((unsigned long long)(n % unit) * 10 + unit / 2) / unit);
+        uint64_t whole = n / unit;
+        uint64_t tenths = ((n % unit) * 10 + unit / 2) / unit;
         if(whole < 10)
         {
             p = std::to_chars(p, buf + sizeof buf, whole).ptr;
@@ -129,6 +130,15 @@ inline std::string human_size(size_t n, bool iec = false)
     std::string s(buf, p);
     s += units[u];
     return s;
+}
+
+inline std::string size_text(uint64_t n, bool human)
+{
+    if(human)
+        return human_size(n, true);
+    char buf[24];
+    char *p = std::to_chars(buf, buf + sizeof buf, n).ptr;
+    return std::string(buf, p);
 }
 
 inline int cmd_ls(int argc, const char *argv[])
@@ -532,6 +542,62 @@ inline int cmd_free(int argc, const char *argv[])
     return 0;
 }
 
+inline int cmd_mount(int argc, const char *argv[])
+{
+    argsparser parser;
+    int st = parse_args(parser, argc, argv);
+    if(st != 0)
+        return st < 0 ? 2 : 0;
+
+    auto mounts = __vfs.mounts();
+    std::printf("%-20s %s\n", "MOUNTPOINT", "TYPE");
+    for(auto &m: mounts)
+        std::printf("%-20s %s\n", m.path.c_str(), m.type.c_str());
+    return 0;
+}
+
+inline int cmd_df(int argc, const char *argv[])
+{
+    bool human = false;
+
+    argsparser parser;
+    parser.add_argument("-h", "--human").flag().help("human-readable sizes")
+        .action([&]{ human = true; });
+
+    int st = parse_args(parser, argc, argv);
+    if(st != 0)
+        return st < 0 ? 2 : 0;
+
+    auto mounts = __vfs.mounts();
+    std::printf("%-20s %-8s %10s %10s %10s %4s\n",
+                "MOUNTPOINT", "TYPE", "SIZE", "USED", "AVAIL", "USE%");
+    for(auto &m: mounts)
+    {
+        xeno::statfs s{};
+        if(__vfs.statfs(m.path.c_str(), &s) < 0)
+        {
+            std::printf("%-20s %-8s %10s %10s %10s %4s\n",
+                        m.path.c_str(), m.type.c_str(), "-", "-", "-", "-");
+            continue;
+        }
+
+        uint64_t used_blocks = s.f_blocks >= s.f_bfree
+            ? s.f_blocks - s.f_bfree : 0;
+        uint64_t avail_blocks = s.f_bavail;
+        uint64_t denom = used_blocks + avail_blocks;
+        unsigned pct = denom != 0
+            ? (unsigned)(used_blocks * 100 / denom) : 0;
+
+        std::string total = size_text(s.f_blocks * s.f_bsize, human);
+        std::string used = size_text(used_blocks * s.f_bsize, human);
+        std::string avail = size_text(avail_blocks * s.f_bsize, human);
+        std::printf("%-20s %-8s %10s %10s %10s %3u%%\n",
+                    m.path.c_str(), m.type.c_str(),
+                    total.c_str(), used.c_str(), avail.c_str(), pct);
+    }
+    return 0;
+}
+
 } // namespace xeno::syscmd_detail
 
 namespace xeno
@@ -560,6 +626,8 @@ inline void syscmd_init()
         {"cd",    syscmd_detail::cmd_cd},
         {"pwd",   syscmd_detail::cmd_pwd},
         {"free",  syscmd_detail::cmd_free},
+        {"mount", syscmd_detail::cmd_mount},
+        {"df",    syscmd_detail::cmd_df},
     };
 
     for(auto &cmd: commands)

@@ -22,6 +22,9 @@ public:
     int mount();
     int umount();
 
+    const char *fs_type() const override;
+    int statfs(struct statfs *buf) override;
+
     int open(const char *pathname, int flags) override;
     int close(int fd) override;
 

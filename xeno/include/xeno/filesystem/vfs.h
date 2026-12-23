@@ -1,6 +1,7 @@
 #pragma once
 
 #include<algorithm>
+#include<cstdint>
 #include<vector>
 #include<string>
 #include<tuple>
@@ -23,6 +24,14 @@ class vfs;
 
 // C++ 层和 C 层共用同一个 struct dirent
 using dirent = struct ::dirent;
+
+struct statfs
+{
+    uint64_t f_bsize = 0;
+    uint64_t f_blocks = 0;
+    uint64_t f_bfree = 0;
+    uint64_t f_bavail = 0;
+};
 
 // interface filesystem
 class ifs
@@ -67,6 +76,17 @@ public:
     // 默认实现：open + fstat + close；有更直接办法的文件系统应当覆盖。
     // 定义放在 vfs 之后（这里 vfs 还是前置声明）。
     virtual int stat(const char *path, struct stat *buf);
+
+    virtual const char *fs_type() const
+    {
+        return "unknown";
+    }
+
+    virtual int statfs(struct statfs *)
+    {
+        errno = ENOSYS;
+        return -1;
+    }
 };
 
 class ifile
@@ -307,6 +327,22 @@ public:
     {
         std::lock_guard _{fd_mutex};
         return fdmap.deallocate(fd);
+    }
+
+    struct mount_entry
+    {
+        std::string path;
+        std::string type;
+    };
+
+    std::vector<mount_entry> mounts()
+    {
+        std::lock_guard _{mount_mutex};
+        std::vector<mount_entry> v;
+        v.reserve(mountpoints.size());
+        for(auto &&[mp, fs]: mountpoints)
+            v.push_back({static_cast<std::string>(mp), fs->fs_type()});
+        return v;
     }
 
     int mount(ifs &f, path dir)
@@ -646,6 +682,24 @@ public:
             return -1;
         }
         return ofs->rename(orel.c_str(), nrel.c_str());
+    }
+
+    int statfs(const char *pathname, struct statfs *buf)
+    {
+        if(pathname == nullptr || buf == nullptr)
+        {
+            errno = EFAULT;
+            return -1;
+        }
+
+        path p{pathname};
+        auto [fs, relative] = get_ifs_and_prefix(p);
+        if(fs == nullptr)
+        {
+            errno = ENOENT;
+            return -1;
+        }
+        return fs->statfs(buf);
     }
 
     int stat(const char *pathname, struct stat *buf)

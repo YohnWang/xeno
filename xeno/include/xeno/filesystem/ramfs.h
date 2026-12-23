@@ -176,6 +176,11 @@ class ramfs final: public ifs
     }
 
 public:
+    const char *fs_type() const override
+    {
+        return "ramfs";
+    }
+
     ramfs()
     {
         root = new ramnode;

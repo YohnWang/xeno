@@ -735,4 +735,35 @@ int littlefs::stat(const char *pathname, struct stat *buf)
     return 0;
 }
 
+const char *littlefs::fs_type() const
+{
+    return "littlefs";
+}
+
+int littlefs::statfs(struct statfs *buf)
+{
+    std::lock_guard _{state_->mutex};
+    if(!state_->mounted)
+    {
+        errno = ENODEV;
+        return -1;
+    }
+
+    lfs_ssize_t used = lfs_fs_size(&state_->lfs);
+    if(used < 0)
+        return fail((int)used);
+
+    uint64_t blocks = state_->lfs.block_count;
+    uint64_t used_blocks = (uint64_t)used;
+    if(used_blocks > blocks)
+        used_blocks = blocks;
+
+    *buf = {};
+    buf->f_bsize = state_->config.block_size;
+    buf->f_blocks = blocks;
+    buf->f_bfree = blocks - used_blocks;
+    buf->f_bavail = buf->f_bfree;
+    return 0;
+}
+
 }
