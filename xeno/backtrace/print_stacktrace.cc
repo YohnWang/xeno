@@ -1,4 +1,5 @@
 #include"stacktrace.h"
+#include"stacktrace_port.h"
 #include<unwind.h>
 #include<stdint.h>
 #include<unistd.h>
@@ -8,6 +9,21 @@
 #include<iterator>
 
 [[gnu::weak]] const char *__programname = "main";
+
+/* Default platform hooks; a platform port can provide strong overrides. */
+extern "C"
+{
+[[gnu::weak]] uintptr_t stacktrace_frame_sp(struct _Unwind_Context *context) noexcept
+{
+    (void)context;
+    return 0;
+}
+
+[[gnu::weak]] void stacktrace_fix_frames(stacktrace_array *parray) noexcept
+{
+    (void)parray;
+}
+}
 
 struct backtrace_context
 {
@@ -29,7 +45,7 @@ static _Unwind_Reason_Code backtrace_callback(struct _Unwind_Context* context, v
 
     // 入口汇编（如 Reset_Handler）没有可恢复的 LR，EHABI 可能在同一帧上循环：
     // 此时 PC 和 SP 都不会变化。递归调用会出现相同 PC，但 SP 逐层不同。
-    uintptr_t sp = static_cast<uintptr_t>(_Unwind_GetGR(context, 13));
+    uintptr_t sp = stacktrace_frame_sp(context);
     if(pc == ctx->last_pc && sp == ctx->last_sp)
         return _URC_END_OF_STACK;
     ctx->last_pc = pc;
@@ -46,6 +62,7 @@ void store_current_stacktrace(stacktrace_array *parray)
     parray->n = 0;
     backtrace_context ctx{parray, 0, 0};
     _Unwind_Backtrace(backtrace_callback, &ctx);
+    stacktrace_fix_frames(parray);
 }
 
 static void write_terminal(const char *s)

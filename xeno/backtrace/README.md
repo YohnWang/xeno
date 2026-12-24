@@ -11,6 +11,14 @@ callee-saved 寄存器信息，缺的只是一条能被 unwinder 识别的“调
 整个实现只使用公开的 `_Unwind_Backtrace` 和文档化的 EHABI unwind 表格式，
 不依赖 libgcc 私有结构，也没有做栈扫描。
 
+支持范围：
+
+| 系列 | 架构 | 状态 |
+|---|---|---|
+| Cortex-M3 / M4 / M4F / M7 / M7F | ARMv7-M | 支持（M3 无 FPU，仅基本帧） |
+| Cortex-M33 / M35P / M55 | ARMv8-M / v8.1-M mainline | 支持，含 TrustZone 跨安全状态与 `SecureFault` |
+| Cortex-M0 / M0+ / M1 / M23 | ARMv6-M / ARMv8-M baseline | 不支持（缺 `IT`、高位寄存器 `MRS`、`UBFX` 等） |
+
 ---
 
 ## 1. 为什么不能直接回溯
@@ -69,9 +77,16 @@ frame_size = (EXC_RETURN & 0x10) ? 0x20 : 0x68
 |---|---|
 | bit 2 | 0 = 异常帧在 MSP，1 = 在 PSP |
 | bit 4 | 1 = 基本帧，0 = FP 扩展帧 |
+| bit 5 | DCRS（ARMv8-M）：0 = 栈上还有 additional state context，1 = 默认规则 |
+| bit 6 | S（ARMv8-M）：1 = 异常帧在 Secure 栈，0 = 在 Non-secure 栈 |
 
 `fault_entry.S` 用 `tst lr, #4` 选择 MSP/PSP，用 `tst lr, #0x10`
-判断帧大小。
+判断帧大小；ARMv8-M 上额外检查 bit 6 和 bit 5，见 2.5。
+
+注意 ARMv8-M 跨安全状态异常时 bit 2 的含义：它保存的是 **ES 所指安全状态**
+被异常修改前的 `CONTROL.SPSEL`，并不一定是异常帧所在栈的选择位。例如 Secure
+处理函数处理 NS 故障（S=0，帧在 NS 栈）时，bit 2 是 `CONTROL_S.SPSEL`，而
+帧实际用的是 `CONTROL_NS.SPSEL` 选出的 MSP_NS/PSP_NS。
 
 ### 2.3 对齐 pad 与异常前 SP
 
@@ -97,6 +112,36 @@ handler 本身永远运行在 MSP 上。异常帧可能在：
 异常帧所在的栈由 `EXC_RETURN` bit 2 选择。handler 自己保存 `R4-R11`
 的缓冲区放在当前 handler 栈（MSP）上，位于 C handler 帧的上方，不会被
 C 代码的栈增长覆盖。
+
+### 2.5 ARMv8-M 安全扩展
+
+M33 / M35P / M55 开启 TrustZone 后：
+
+- **栈 bank（bit 6）**：Secure 处理函数处理 Non-secure 故障（例如 NS 故障
+  升级到 Secure，或 NS 访问 Secure 区触发 SecureFault）时，异常帧在 NS 栈上。
+  Secure 镜像必须用 `-mcmse` 编译（`__ARM_FEATURE_CMSE == 3`），入口才在
+  bit6 为 0 时读 NS 栈；非 Secure 构建和无安全扩展的 ARMv7-M 只用 `msp/psp`。
+  跨安全状态时 MSP_NS/PSP_NS 的选择位取 `CONTROL_NS.SPSEL`（bit1），而不是
+  `EXC_RETURN` bit2；同安全状态时才用 bit2 选 MSP/PSP。
+- **additional state context（bit 5 / DCRS）**：DCRS 为 0 时，硬件在核心帧
+  下方的低地址处额外压了 0x28 字节：
+
+  | 偏移 | 内容 |
+  |---|---|
+  | SP + 0x00 | integrity signature |
+  | SP + 0x04 | reserved |
+  | SP + 0x08 .. SP + 0x24 | R4 .. R11 |
+  | SP + 0x28 | 核心帧 R0 |
+
+  入口把核心帧基址修正为 `SP + 0x28`，并从 `SP + 0x08` 把 R4-R11 复制到
+  handler 栈上的标准保存块，后续展开逻辑不变。按架构该上下文只出现在
+  Secure 代码被 Non-secure 异常抢占时，同步故障帧通常为默认规则。
+- **SecureFault**：向量表第 7 项，`fault_entry.S` 在定义了
+  `__ARM_FEATURE_CMSE` 时提供 `SecureFault_Handler`（fault id 4）。
+- **additional FP context**：S16-S31 只在 Secure 背景被 Non-secure 异常抢占
+  时压栈；同步故障帧不会出现，因此不解析。
+- **M55 / MVE**：FP 上下文包含 VPR，但占用原保留字，FP 帧仍是 0x48，
+  总帧长仍是 0x68。
 
 ---
 
@@ -189,6 +234,10 @@ C 帧到汇编桩这一段的 LR 由编译器正常保存；我们只需要保�
 必须按 AAPCS 保存/恢复；即使不使用，它们也会保持不变。因此等 unwinder
 走到汇编桩时，r9/r10/r11 仍然是异常入口设置的值。
 
+因此 `fault_handler_c` **不能标记为 `noreturn`**：编译器会据此省略
+callee-saved 寄存器的保存，在改用 r9 后破坏上述约定（例如 r9 装载的
+异常前 SP 被覆盖成 0）。函数末尾保持死循环，但不加 `[[noreturn]]`。
+
 ### 4.2 保存块布局
 
 `fault_entry.S` 在 handler 栈上分配 32 字节：
@@ -211,29 +260,54 @@ C 帧到汇编桩这一段的 LR 由编译器正常保存；我们只需要保�
 ### 4.3 汇编入口流程
 
 ```asm
+@ 1. 选栈：同安全状态用 bit2 选 MSP/PSP；Secure 构建（-mcmse）在 bit6=0 时
+@    读 CONTROL_NS.SPSEL 选择 MSP_NS/PSP_NS
+#if SECURE_BUILD
+tst     lr, #0x40
+bne     .Lstack_secure
+mrs     r3, control_ns
+tst     r3, #2
+ite     eq
+mrseq   r12, msp_ns
+mrsne   r12, psp_ns
+b       .Lstack_done
+.Lstack_secure:
+#endif
 tst     lr, #4
 ite     eq
 mrseq   r12, msp
-mrsne   r12, psp          @ r12 = F（帧基址）
+mrsne   r12, psp            @ r12 = 帧底（最低地址）
+.Lstack_done:
 
+@ 2. 归一化 callee-saved 块
 sub     sp, sp, #32
+tst     lr, #0x20           @ DCRS = 0 -> additional state context 存在
+beq     .Lcallee_stacked
 stmia   sp, {r4-r8, r10, r11}
-str     r9, [sp, #28]     @ 保存故障时的 R4-R11
-mov     r10, sp           @ r10 = 保存块
+str     r9, [sp, #28]       @ 默认：保存 live R4-R11
+mov     r11, r12            @ 核心帧基址 = r12
+b       .Lcallee_done
+.Lcallee_stacked:
+ldr     r3, [r12, #0x08]    @ 从上下文搬 R4..R11 到标准块
+str     r3, [sp, #0]
+...                         @ 其余寄存器按同样方式重排，r9 存到 +0x1C
+add     r11, r12, #0x28     @ 核心帧基址 = SP + 0x28
+.Lcallee_done:
+mov     r10, sp             @ r10 = 保存块
 
-ldr     r3, [r12, #0x1C]  @ 压栈 xPSR
+@ 3. 异常前 SP：核心帧基址 + 帧长 + 对齐 pad
+ldr     r3, [r11, #0x1C]    @ 压栈 xPSR
 ubfx    r9, r3, #9, #1
-lsl     r9, r9, #2        @ pad = 0 或 4
+lsl     r9, r9, #2          @ pad = 0 或 4
 tst     lr, #0x10
 ite     eq
 addeq   r9, r9, #0x68
 addne   r9, r9, #0x20
-add     r9, r9, r12       @ r9 = 异常前 SP
+add     r9, r9, r11         @ r9 = 异常前 SP
 
-mov     r11, r12          @ r11 = F
-mov     r0, r12           @ exception_frame_t *
-mov     r1, lr            @ EXC_RETURN
-mov     r3, r10           @ callee_saved_t *
+mov     r0, r11             @ exception_frame_t *
+mov     r1, lr              @ EXC_RETURN
+mov     r3, r10             @ callee_saved_t *
 
 .fnstart
 .Lfault_bl:
@@ -315,6 +389,12 @@ libgcc 内部有 `__gnu_Unwind_Backtrace(trace, arg, phase2_vrs *)`，可以直�
    指令的下一条，减 1 才能落到调用点）；
 5. 遇到 PC 为 0、数组满、或连续重复 PC 时停止。连续重复保护是为了防止
    走到线程入口 trampoline 后 EHABI 在同一个伪帧上无限循环。
+6. 任务入口帧（FreeRTOS 把初始 LR 设为 `prvTaskExitError` 这类函数入口）
+   不是调用返回地址，`pc - 1` 会落到上一个函数。回溯结束后通过平台钩子
+   `stacktrace_fix_frames` 修正最后一帧：Cortex-M 实现在
+   `stacktrace_cortex_m.cc` 用 `.ARM.exidx` 检查若 `pc` 正好是函数起始地址
+   就保留 `pc` 本身；`print_stacktrace.cc` 只保留弱符号空实现，不依赖
+   Cortex-M 细节。
 
 ---
 
@@ -344,6 +424,11 @@ main -> fault_outer -> fault_middle -> fault_leaf
 `fault_leaf` 是叶子时，如果编译时没有 `-funwind-tables`，GCC 会生成
 `.cantunwind`，libgcc 会在调用 trace 回调前停止，结果只剩故障 PC。
 因此项目在顶层 CMakeLists.txt 全局加了 `-funwind-tables`。
+
+跨 CPU 验证用 `test/fault_cpu/run.sh`：在 QEMU `mps2-an385`（M3）、
+`mps2-an386`（M4）、`mps2-an500`（M7）、`mps2-an505`（M33，含 Secure /
+TrustZone 跨安全状态）上跑基本帧、FP 帧，以及 Secure 处理函数回溯 NS
+调用链和 SecureFault 路径；M35P/M55 只做编译验证（QEMU 8.2 无对应机器）。
 
 运行方式：
 
@@ -381,6 +466,13 @@ fault_leaf -> fault_middle -> fault_outer -> main -> main_routine
 7. **对齐 pad / MSP 异常帧**：代码按架构实现，但测试只覆盖了 PSP 线程
    上下文且 xPSR bit 9 为 0 的情况。MSP 帧和对齐 pad 分支建议在真实
    硬件上再验证一次。
+8. **支持的 CPU**：仅 ARMv7-M 和 ARMv8-M/v8.1-M mainline（M3/M4/M7/
+   M33/M35P/M55）。M0/M0+/M1/M23 缺少 `IT`、高位寄存器 `MRS`、`UBFX`
+   等指令，编译期会报错。
+9. **TrustZone 构建**：Secure 镜像需要用 `-mcmse` 编译，入口才能访问
+   `msp_ns/psp_ns`；Non-secure 镜像和不带安全扩展的工程不需要。
+10. **additional FP context**：S16-S31 只在 Secure 背景被 Non-secure 异常
+    抢占时压栈，同步故障帧不会出现，当前不解析。
 
 ---
 
@@ -403,9 +495,11 @@ fault_leaf -> fault_middle -> fault_outer -> main -> main_routine
 
 | 文件 | 作用 |
 |---|---|
-| `fault_entry.S` | 四个异常入口、保存 R4-R11、计算异常前 SP、手写 exidx 伪帧 |
+| `fault_entry.S` | 异常入口（含 SecureFault）、栈 bank / additional state context 归一化、计算异常前 SP、手写 exidx 伪帧 |
 | `fault_handler.cc` | 打印寄存器、构造回溯、过滤 handler 帧、输出地址 |
-| `print_stacktrace.cc` | 普通执行点的回溯（`_Unwind_Backtrace`） |
+| `print_stacktrace.cc` | 平台无关的普通执行点回溯（`_Unwind_Backtrace`）与 addr2line 输出 |
+| `stacktrace_port.h` | 平台端口钩子声明（SP 获取、回溯帧地址修正） |
+| `stacktrace_cortex_m.cc` | Cortex-M 适配：AAPCS SP 寄存器与 `.ARM.exidx` 末帧修正 |
 | `CMakeLists.txt` | 汇编源文件与本库的 `-funwind-tables` |
 | `test/fault_test.cc` | 基本帧 / FP 扩展帧 / 叶子函数故障测试 |
 

@@ -7,6 +7,7 @@ target_sources(xeno_backtrace
         fault_entry.S
         fault_handler.cc
         print_stacktrace.cc
+        stacktrace_cortex_m.cc
 )
 
 target_link_libraries(xeno_backtrace PUBLIC xeno_headers)

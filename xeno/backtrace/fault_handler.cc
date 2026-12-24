@@ -6,6 +6,7 @@
 #include <unwind.h>
 
 #include <stacktrace.h>
+#include "stacktrace_port.h"
 
 /*
  * Cortex-M fault backtrace.  See README.md in this directory for the full
@@ -13,9 +14,11 @@
  */
 
 /*
- * Cortex-M exception frame, core part.  The hardware always pushes these
- * eight words first; an FP extended frame only appends S0-S15/FPSCR after
- * xPSR, so the layout below is valid for both frame kinds.
+ * Cortex-M exception frame, core (state context) part.  The hardware always
+ * pushes these eight words; an FP extended frame appends S0-S15/FPSCR (and
+ * VPR on MVE) after xPSR, so the core layout below is valid for both frame
+ * kinds.  On ARMv8-M with an additional state context, fault_entry.S skips
+ * the 0x28-byte block below this core frame and passes the adjusted base.
  */
 struct exception_frame_t
 {
@@ -31,7 +34,9 @@ struct exception_frame_t
 
 /*
  * Callee-saved registers saved by fault_entry.S.  Order must match the
- * stmia/str in that file: r4-r8, r10, r11, then r9.
+ * canonical block built in that file: r4-r8, r10, r11, then r9.  With
+ * EXC_RETURN.DCRS clear, the block is copied from the additional state
+ * context instead of live registers, with the same layout.
  */
 struct callee_saved_t
 {
@@ -73,6 +78,7 @@ static const char *fault_name(uintptr_t id)
         case 1: return "MemManage_Handler";
         case 2: return "BusFault_Handler";
         case 3: return "UsageFault_Handler";
+        case 4: return "SecureFault_Handler";
         default: return "Fault_Handler";
     }
 }
@@ -112,7 +118,7 @@ static _Unwind_Reason_Code fault_trace_callback(struct _Unwind_Context *context,
     /* Without a recoverable LR (entry trampoline/assembly) EHABI can walk the
        same frame forever: PC and SP both stay unchanged.  Recursion reuses
        the same PC but SP changes on every level. */
-    uintptr_t sp = static_cast<uintptr_t>(_Unwind_GetGR(context, 13));
+    uintptr_t sp = stacktrace_frame_sp(context);
     if(pc == ctx->last_pc && sp == ctx->last_sp)
         return _URC_END_OF_STACK;
     ctx->last_pc = pc;
@@ -133,10 +139,18 @@ static void store_fault_stacktrace(stacktrace_array *out, uintptr_t fault_pc)
 
     fault_trace_context ctx{out, normalized, 0, 0, false};
     _Unwind_Backtrace(fault_trace_callback, &ctx);
+    stacktrace_fix_frames(out);
 }
 
-/* Called from fault_entry.S with exactly this argument layout. */
-[[noreturn, gnu::used, gnu::noinline]]
+/*
+ * Called from fault_entry.S with exactly this argument layout.
+ *
+ * Deliberately not [[noreturn]]: the synthetic unwind relies on r9/r10/r11
+ * surviving through the C handler per AAPCS.  A noreturn function lets the
+ * compiler clobber callee-saved registers without saving them, which breaks
+ * the unwind context (r9 is the carrier for the interrupted SP).
+ */
+[[gnu::used, gnu::noinline]]
 void fault_handler_c(exception_frame_t *frame, uintptr_t exc_return,
                      uintptr_t fault_id, const callee_saved_t *saved)
 {
@@ -175,10 +189,9 @@ void fault_handler_c(exception_frame_t *frame, uintptr_t exc_return,
     store_fault_stacktrace(&array, frame->pc);
     print_stacktrace_array(&array);
 
-    while(1)
+    for(;;)
     {
     }
-    __builtin_unreachable();
 }
 
 }
